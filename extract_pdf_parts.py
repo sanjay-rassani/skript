@@ -40,6 +40,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 import time
 from collections import defaultdict
@@ -239,6 +240,7 @@ class Cluster:
     ink: int = 0
     attached: list = field(default_factory=list) # bboxes of small labels merged into it
     grp: bool | None = None                      # cached "is a text group" decision
+    heads: list = field(default_factory=list)    # bboxes of unframed bold headings in it
 
 
 @dataclass
@@ -388,6 +390,7 @@ class PageAnalyzer:
         if not opt.keep_pictures:            # photos / maps without a view title
             clusters = [c for c in clusters if c.titles or not self.is_picture(c)]
         clusters = self.merge_contained(clusters)
+        clusters = self.join_subdetail_rows(clusters)
         clusters = self.merge_into_views(clusters)
 
         groups = [c for c in clusters if self.is_group(c)]
@@ -473,20 +476,53 @@ class PageAnalyzer:
         small = ((cc.y1 - cc.y0) <= self.mm(6)) & ((cc.x1 - cc.x0) <= self.mm(15))
         return float(cc.area[small].sum()) / max(1, int(cc.area.sum()))
 
-    def title_label(self, b):
+    def lettering(self, b, trim_mm: float = 0.0, dpi: int = 300):
+        """(median letter height mm, mean stroke thickness mm, glyph count) of the ink
+        in analysis box b, measured on a sharp local render (the analysis bitmap of a
+        large sheet is too coarse for this)."""
+        r = pymupdf.Rect(*[v / self.s for v in b])
+        t = trim_mm * 72 / 25.4
+        r = pymupdf.Rect(r.x0 + t, r.y0 + t, r.x1 - t, r.y1 - t)
+        if r.is_empty or r.width < 2 or r.height < 2:
+            return 0.0, 0.0, 0
+        pix = self.page.get_pixmap(clip=r, dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False)
+        a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, 0]
+        a = a < self.opt.ink_threshold
+        if not a.any():
+            return 0.0, 0.0, 0
+        px = 25.4 / dpi
+        cc = CC(a)
+        h = cc.y1 - cc.y0
+        hh = h[(h * px >= 1.2) & (h * px <= 12)]
+        height = float(np.median(hh)) * px if hh.size else 0.0
+        core = a.copy()
+        core[1:-1, 1:-1] = (a[1:-1, 1:-1] & a[:-2, 1:-1] & a[2:, 1:-1]
+                            & a[1:-1, :-2] & a[1:-1, 2:])
+        edge = int((a & ~core).sum())
+        thick = 2.0 * float(a.sum()) / max(1, edge) * px
+        return height, thick, int(hh.size)
+
+    def is_bold_heading(self, b, trim_mm: float = 0.0) -> bool:
+        """Large bold lettering, as used for view titles ("Ansicht C", "Schaltschema").
+        Notes and dimension text are drawn with thin strokes (<= 0.5 mm here, titles >= 0.56)."""
+        h, t, n = self.lettering(b, trim_mm)
+        return n >= 3 and h >= 0.85 * self.opt.title_height and t >= self.opt.title_stroke
+
+    def title_label(self, b, bold: bool = False):
         """If a centred scale label ("M 1:50") sits right under box b, return its bbox."""
         mm = self.mm
         bx0, by0, bx1, by1 = b
         bw, bh = bx1 - bx0, by1 - by0
         if bw < mm(12) or bh > mm(40):
             return None
-        # view titles are lettered much larger than notes
-        m2 = mm(0.5) + 2
-        inner = self.ink_noimg[by0 + m2:by1 - m2, bx0 + m2:bx1 - m2]
-        icc = CC(inner)
-        hh = (icc.y1 - icc.y0)[(icc.y1 - icc.y0) >= mm(1.2)]
-        if hh.size < 3 or float(np.median(hh)) * 25.4 / self.adpi < self.opt.title_height:
-            return None
+        if not bold:
+            # view titles are lettered much larger than notes
+            m2 = mm(0.5) + 2
+            inner = self.ink_noimg[by0 + m2:by1 - m2, bx0 + m2:bx1 - m2]
+            icc = CC(inner)
+            hh = (icc.y1 - icc.y0)[(icc.y1 - icc.y0) >= mm(1.2)]
+            if hh.size < 3 or float(np.median(hh)) * 25.4 / self.adpi < self.opt.title_height:
+                return None
         ry0 = by1 + 1
         ry1 = min(self.frame[3], by1 + max(int(0.9 * bh), mm(8)))
         if ry1 - ry0 < mm(2):
@@ -507,8 +543,10 @@ class PageAnalyzer:
         sel = inside & (cc.y0 <= ymin + mm(2.5))
         ux0, uy0 = int(cc.x0[sel].min()), int(cc.y0[sel].min())
         ux1, uy1 = int(cc.x1[sel].max()), int(cc.y1[sel].max())
-        if self.hl[ry0:ry0 + uy1 + 2, bx0 + ux0:bx0 + ux1].any():   # another box right below: not a title
-            return None
+        if not bold and self.hl[ry0:ry0 + uy1 + 2, bx0 + ux0:bx0 + ux1].any():
+            return None             # another box right below: not a title
+            # (skipped for bold titles: at low analysis dpi bold label glyphs can
+            #  fuse into a horizontal run that looks like a ruled line)
         lw, lh = ux1 - ux0, uy1 - uy0
         if not (mm(4) <= lw <= 0.75 * bw and lh <= mm(6) and sel.sum() >= 3):
             return None
@@ -526,8 +564,10 @@ class PageAnalyzer:
         if len(st.cells) == 1:
             if not self.texty(b):
                 return
-            lab = self.title_label(b)
-            if lab:
+            bold = (b[2] - b[0] >= self.mm(12) and b[3] - b[1] <= self.mm(40)
+                    and self.is_bold_heading(b, trim_mm=0.7))
+            lab = self.title_label(b, bold)
+            if lab or bold:          # framed bold title, with or without "M 1:xx" label
                 st.kind, st.title_label = "title", lab
             else:
                 st.kind = "box"
@@ -752,7 +792,73 @@ class PageAnalyzer:
         clusters = out
         clusters = self.attach_orphan_titles(clusters)
         clusters = self.absorb_small_titled(clusters)
+        clusters = self.attach_headings(clusters)
         clusters = self.merge_tiny(clusters)
+        return clusters
+
+    def attach_headings(self, clusters):
+        """An unframed bold heading line ("Kabelkanal bis MFA1") joins the drawing
+        right below it. Unlike framed titles it never splits a view."""
+        mm = self.mm
+        heads = []
+        for c in clusters:
+            w, h = c.box[2] - c.box[0], c.box[3] - c.box[1]
+            if (not c.titles and mm(2) <= h <= mm(8) and w >= mm(15)
+                    and self.is_bold_heading(c.box)):
+                heads.append(c)
+        for hd in heads:
+            if hd not in clusters:
+                continue
+            hx0, _, hx1, hy1 = hd.box
+            best, bd = None, None
+            for c in clusters:
+                if c is hd or c.box[1] < hy1 - mm(1):
+                    continue                          # only drawings below the heading
+                ov = min(hx1, c.box[2]) - max(hx0, c.box[0])
+                if ov < 0.3 * min(hx1 - hx0, c.box[2] - c.box[0]):
+                    continue
+                d = box_gap(hd.box, c.box)
+                if d <= mm(15) and (bd is None or d < bd):
+                    best, bd = c, d
+            if best is not None:
+                m = self.merge(best, hd)
+                m.heads.append(hd.box)
+                clusters[clusters.index(best)] = m
+                clusters.remove(hd)
+        return clusters
+
+    def join_subdetail_rows(self, clusters):
+        """A framed title centred over a row of captioned sub-details
+        ("Roxtec-Durchführungen" over "Rox R-200 (R1)", "Rox R-150 (R2)", ...)
+        takes the whole row into its view."""
+        mm = self.mm
+        for v in [c for c in clusters if c.titles]:
+            if v not in clusters:
+                continue
+            t = v.titles[0].box
+            tcx = (t[0] + t[2]) / 2
+            rows = defaultdict(list)          # heading row y -> clusters
+            for c in clusters:
+                if c.titles or not c.heads:
+                    continue
+                for hb in c.heads:
+                    cy = (hb[1] + hb[3]) / 2
+                    if t[3] <= cy <= t[3] + mm(60) and v.box[1] <= cy <= v.box[3]:
+                        key = next((k for k in rows if abs(k - cy) <= mm(3)), cy)
+                        if c not in rows[key]:
+                            rows[key].append(c)
+                        break
+            for cy, row in sorted(rows.items()):
+                x0 = min([v.box[0]] + [c.box[0] for c in row])
+                x1 = max([v.box[2]] + [c.box[2] for c in row])
+                if abs((x0 + x1) / 2 - tcx) > 0.1 * (x1 - x0):
+                    continue
+                for c in row:
+                    if c in clusters:
+                        i = clusters.index(v)
+                        v = self.merge(v, c)
+                        clusters[i] = v
+                        clusters.remove(c)
         return clusters
 
     def split_cluster(self, c: Cluster) -> list[Cluster]:
@@ -813,7 +919,8 @@ class PageAnalyzer:
     def merge(self, a: Cluster, b: Cluster, attach: bool = False) -> Cluster:
         return Cluster(box=box_union(a.box, b.box), parts=a.parts + b.parts,
                        titles=a.titles + b.titles, ink=a.ink + b.ink,
-                       attached=a.attached + b.attached + ([b.box] if attach else []))
+                       attached=a.attached + b.attached + ([b.box] if attach else []),
+                       heads=a.heads + b.heads)
 
     def attach_orphan_titles(self, clusters):
         orphans = [c for c in clusters if self.is_orphan_title(c)]
@@ -849,15 +956,23 @@ class PageAnalyzer:
         for t in sorted([c for c in clusters if c.titles], key=lambda c: c.ink):
             if t not in clusters:
                 continue
+            # compare drawing content, not the (bold, ink-heavy) title lettering
+            tink = sum(self.count(self.ii_ink, x.box) for x in t.titles)
+            core = max(t.ink - tink, t.ink // 4)
             cands = [c for c in clusters if c is not t and not c.titles and not self.is_tiny(c)
-                     and not self.is_group(c) and c.ink >= 2 * t.ink
+                     and not self.is_group(c) and c.ink >= 2 * core
                      and box_gap(t.box, c.box) <= mm(15)]
             if not cands:
                 continue
 
-            def score(c):
+            def score(c, t=t):
                 d = box_gap(t.box, c.box)
                 return d * 1.5 + mm(3) if (c.box[1] + c.box[3]) / 2 < t.box[3] else d
+            # don't take a drawing that sits closer to another view title
+            others = [o for o in clusters if o is not t and o.titles]
+            cands = [c for c in cands if all(score(c, o) >= score(c) for o in others)]
+            if not cands:
+                continue
             best = min(cands, key=score)
             clusters[clusters.index(best)] = self.merge(best, t)
             clusters.remove(t)
@@ -1092,6 +1207,9 @@ def process_pdf(pdf: str, out_dir: str, opt, log=print, progress=None) -> int:
         done_items = 0
         pdir = os.path.join(out_dir, f"page_{pno:02d}")
         os.makedirs(pdir, exist_ok=True)
+        for old in os.listdir(pdir):          # images from an earlier run of this page
+            if re.fullmatch(rf"p{pno:02d}_(drawing|table|section)_\d+\.png", old):
+                os.remove(os.path.join(pdir, old))
         named = []
         counts = {}
         for kind in ("drawing", "table", "section"):
@@ -1160,6 +1278,8 @@ def build_parser():
                     help="do not blank out neighbouring content inside a drawing's crop")
     ap.add_argument("--title-height", type=float, default=2.7,
                     help="min letter height in mm of a view title like 'Schnitt A-A' (default 2.7)")
+    ap.add_argument("--title-stroke", type=float, default=0.53,
+                    help="min stroke thickness in mm of bold title lettering (default 0.53)")
     ap.add_argument("--attach", type=float, default=30.0,
                     help="labels/boxes within this many mm of a titled view join that view's image (default 30)")
     ap.add_argument("--also-embedded", action="store_true",

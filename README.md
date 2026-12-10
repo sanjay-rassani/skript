@@ -105,6 +105,7 @@ On Windows use `.venv\Scripts\python.exe` instead of `.venv/bin/python`.
 | `--ink-threshold` | 200 | gray level below which a pixel counts as ink |
 | `--pad` / `--pad-table` | 6 / 2 | padding in points around drawings / tables |
 | `--title-height` | 2.7 | min letter height in mm of a view title |
+| `--title-stroke` | 0.53 | min stroke thickness in mm of bold title lettering |
 | `--attach` | 30 | labels/boxes within this many mm of a titled view join that view |
 | `--no-isolate` | off | don't blank out neighbouring content inside a drawing's crop |
 | `--also-embedded` | off | also export tables/boxes inside a drawing as separate images |
